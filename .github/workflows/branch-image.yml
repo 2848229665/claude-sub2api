@@ -10,6 +10,9 @@ on:
   push:
     branches:
       - 'claude-sub2api-*'
+    # 推送 git 标签（如 claude-sub2api-v0.2.32.1）时，镜像标签就是这个标签名
+    tags:
+      - 'claude-sub2api-*'
   workflow_dispatch:
 
 concurrency:
@@ -55,7 +58,8 @@ jobs:
           branch="${GITHUB_REF_NAME//\//-}"
           short_sha="${GITHUB_SHA::7}"
           image="ghcr.io/${owner}/${repo}"
-          version="$(cat backend/cmd/server/VERSION)-${branch}-${short_sha}"
+          # 页面显示的版本号只用 VERSION 文件；具体提交看镜像标签 :<分支名>-<短 sha> 和 COMMIT
+          version="$(tr -d '[:space:]' < backend/cmd/server/VERSION)"
           {
             echo "image=${image}"
             echo "tags=${image}:${branch},${image}:${branch}-${short_sha}"
