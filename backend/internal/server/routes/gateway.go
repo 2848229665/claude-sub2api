@@ -210,6 +210,9 @@ func RegisterGatewayRoutes(
 	gateway.Use(groupBodyLimit)
 	gateway.Use(clientRequestID)
 	gateway.Use(opsErrorLogger)
+	// 名单内 Claude 分组的 request-id：必须在 apiKeyAuth 之前，才能覆盖鉴权拒绝的响应。
+	// 只对 POST /v1/messages 生效，其余路由直接放行。
+	gateway.Use(handler.ClaudeRequestIDMiddleware(cfg))
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
