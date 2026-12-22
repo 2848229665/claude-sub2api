@@ -69,7 +69,7 @@ func TestClaudeRequestIDMiddleware_SuccessHeaderOnlyBodyUntouched(t *testing.T) 
 	require.Equal(t, `{"id":"msg_1","type":"message"}`, rec.Body.String())
 }
 
-func TestClaudeRequestIDMiddleware_AuthRejectionGetsHeaderAndBody(t *testing.T) {
+func TestClaudeRequestIDMiddleware_AuthRejectionGetsHeader(t *testing.T) {
 	apiKey := claudeRequestIDTestKey(testClaudeGroupID, service.PlatformAnthropic)
 	auth := func(c *gin.Context) {
 		// 与 apiKeyAuth 一致：识别出 Key 后先记 Ops 回退 Key，再做余额检查并拒绝
@@ -81,12 +81,10 @@ func TestClaudeRequestIDMiddleware_AuthRejectionGetsHeaderAndBody(t *testing.T) 
 	})
 
 	rec := doClaudeRequestIDRequest(engine, "/v1/messages")
-	headerID := rec.Header().Get("request-id")
 	require.Equal(t, http.StatusForbidden, rec.Code)
-	require.NotEmpty(t, headerID)
-	require.True(t, gjson.Valid(rec.Body.String()), rec.Body.String())
-	require.Equal(t, headerID, gjson.Get(rec.Body.String(), "request_id").String())
-	require.Equal(t, "Insufficient account balance", gjson.Get(rec.Body.String(), "message").String())
+	require.NotEmpty(t, rec.Header().Get("request-id"))
+	// body 里原本没有 request_id：不新增、不改动
+	require.Equal(t, `{"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance"}`, rec.Body.String())
 }
 
 func TestClaudeRequestIDMiddleware_UpstreamErrorRequestIDOverwritten(t *testing.T) {
@@ -106,7 +104,7 @@ func TestClaudeRequestIDMiddleware_UpstreamErrorRequestIDOverwritten(t *testing.
 	require.Equal(t, "bad", gjson.Get(body, "error.message").String())
 }
 
-func TestClaudeRequestIDMiddleware_GatewayErrorBodyGetsRequestID(t *testing.T) {
+func TestClaudeRequestIDMiddleware_ErrorBodyWithoutRequestIDUntouched(t *testing.T) {
 	apiKey := claudeRequestIDTestKey(testClaudeGroupID, service.PlatformAnthropic)
 	gh := &GatewayHandler{cfg: listedCfg()}
 	engine := newClaudeRequestIDTestEngine(listedCfg(), authOK(apiKey), func(c *gin.Context) {
@@ -115,10 +113,9 @@ func TestClaudeRequestIDMiddleware_GatewayErrorBodyGetsRequestID(t *testing.T) {
 	})
 
 	rec := doClaudeRequestIDRequest(engine, "/v1/messages")
-	headerID := rec.Header().Get("request-id")
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	require.Equal(t, headerID, gjson.Get(rec.Body.String(), "request_id").String())
-	require.Equal(t, "error", gjson.Get(rec.Body.String(), "type").String())
+	require.NotEmpty(t, rec.Header().Get("request-id"))
+	require.Equal(t, `{"error":{"message":"busy","type":"overloaded_error"},"type":"error"}`, rec.Body.String())
 }
 
 func TestClaudeRequestIDMiddleware_StreamUntouched(t *testing.T) {
@@ -214,17 +211,34 @@ func TestClaudeRequestIDMiddleware_OpsStampFallsBackToEmittedID(t *testing.T) {
 	require.Equal(t, rec.Header().Get("request-id"), stamped)
 }
 
-func TestInjectClaudeRequestIDIntoErrorBody(t *testing.T) {
-	out, ok := injectClaudeRequestIDIntoErrorBody([]byte(`{"type":"error","error":{"type":"x","message":"y"}}`), "req_A")
-	require.True(t, ok)
-	require.Equal(t, "req_A", gjson.GetBytes(out, "request_id").String())
-
-	out, ok = injectClaudeRequestIDIntoErrorBody([]byte(`  {"request_id":"req_OLD"}  `), "req_B")
+func TestReplaceClaudeRequestIDInErrorBody(t *testing.T) {
+	out, ok := replaceClaudeRequestIDInErrorBody([]byte(`  {"type":"error","error":{"type":"x"},"request_id":"req_OLD"}  `), "req_B")
 	require.True(t, ok)
 	require.Equal(t, "req_B", gjson.GetBytes(out, "request_id").String())
+	require.Equal(t, "x", gjson.GetBytes(out, "error.type").String())
 
-	for _, body := range []string{"", "not json", `["array"]`, `{"broken":`} {
-		_, ok = injectClaudeRequestIDIntoErrorBody([]byte(body), "req_C")
+	// 只有嵌套层有 request_id、顶层没有：不动
+	_, ok = replaceClaudeRequestIDInErrorBody([]byte(`{"error":{"request_id":"req_NESTED"}}`), "req_C")
+	require.False(t, ok)
+
+	// 没有 request_id、非 JSON、非对象、残缺 JSON、空 body：一律不动，也不报错
+	for _, body := range []string{
+		`{"type":"error","error":{"type":"x","message":"y"}}`,
+		"", "not json", `["array"]`, `{"broken":`,
+	} {
+		_, ok = replaceClaudeRequestIDInErrorBody([]byte(body), "req_C")
 		require.False(t, ok, body)
 	}
+}
+
+func TestClaudeRequestIDMiddleware_BrokenJSONErrorBodyPassesThrough(t *testing.T) {
+	apiKey := claudeRequestIDTestKey(testClaudeGroupID, service.PlatformAnthropic)
+	broken := `{"type":"error","request_id":"req_X"`
+	engine := newClaudeRequestIDTestEngine(listedCfg(), authOK(apiKey), func(c *gin.Context) {
+		c.Data(http.StatusBadGateway, "application/json", []byte(broken))
+	})
+	rec := doClaudeRequestIDRequest(engine, "/v1/messages")
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.NotEmpty(t, rec.Header().Get("request-id"))
+	require.Equal(t, broken, rec.Body.String())
 }

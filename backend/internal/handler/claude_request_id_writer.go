@@ -24,8 +24,9 @@ const (
 
 // ClaudeRequestIDMiddleware 让名单内 Claude 分组的 /v1/messages 响应与官方一致：
 //   - 所有响应（成功、流式、报错，包括鉴权中间件拒绝的）都带响应头 request-id；
-//   - HTTP 报错（4xx/5xx）的 JSON body 顶层写入同值的 request_id，覆盖上游透传来的值；
-//   - 成功 body 与流式中途的 event: error 不改动（官方也不带）。
+//   - HTTP 报错（4xx/5xx）的 JSON body 顶层已有 request_id 时（上游透传的官方报错），
+//     替换成同一个值；body 里没有 request_id 时不新增、不改动；
+//   - 成功 body 与流式中途的 event: error 不改动。
 //
 // 必须注册在 apiKeyAuth 之前，才能覆盖鉴权阶段的拒绝响应。分组是否命中在第一次写响应时
 // 判断：此时要么已通过鉴权，要么鉴权在拒绝前已记录了识别出的 Key（Ops 回退 Key）。
@@ -169,18 +170,22 @@ func (w *claudeRequestIDWriter) finish() {
 		return
 	}
 	body := w.buf.Bytes()
-	if rewritten, ok := injectClaudeRequestIDIntoErrorBody(body, w.id); ok {
+	if rewritten, ok := replaceClaudeRequestIDInErrorBody(body, w.id); ok {
 		body = rewritten
 		w.ResponseWriter.Header().Del("Content-Length")
 	}
 	_, _ = w.ResponseWriter.Write(body)
 }
 
-// injectClaudeRequestIDIntoErrorBody 在 JSON 对象顶层写入 request_id（已有则覆盖，
-// 例如上游原样透传的官方报错）。不是合法 JSON 对象时原样返回 false。
-func injectClaudeRequestIDIntoErrorBody(body []byte, id string) ([]byte, bool) {
+// replaceClaudeRequestIDInErrorBody 只替换报错 body 顶层已有的 request_id（例如上游原样透传的
+// 官方报错），让它与响应头一致。body 里没有 request_id、不是合法 JSON 对象、或改写失败时，
+// 一律返回 false，由调用方原样输出原始 body，绝不因此改变响应或报错。
+func replaceClaudeRequestIDInErrorBody(body []byte, id string) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || trimmed[0] != '{' || !gjson.ValidBytes(trimmed) {
+		return nil, false
+	}
+	if !gjson.GetBytes(trimmed, "request_id").Exists() {
 		return nil, false
 	}
 	out, err := sjson.SetBytes(trimmed, "request_id", id)
