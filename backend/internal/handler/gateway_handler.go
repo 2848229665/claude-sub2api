@@ -132,6 +132,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
 		return
 	}
+	// 名单内 Claude 分组：在写出任何响应之前生成 request-id 并写入响应头，
+	// 成功、流式与报错响应都会携带；同时存进请求 ctx，供 usage 记录落库。
+	h.bindClaudeRequestID(c, apiKey)
 
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
@@ -1170,6 +1173,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 错误路径共用：后者若不入账，上游已计量的请求会完全漏记漏计费（#5148）。
 			submitForwardUsage := func(result *service.ForwardResult) {
 				logNonStreamDisconnectBilling(c, reqLog, nonStreamDrain, account, result)
+				stampForwardClaudeMessageID(c, result)
 				if delegatedResult != nil {
 					quotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
 					if isPoolAttempt {

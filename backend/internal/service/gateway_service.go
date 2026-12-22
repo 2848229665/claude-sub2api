@@ -742,8 +742,11 @@ type ForwardResult struct {
 	RequestID string
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
-	Usage           ClaudeUsage
-	Model           string
+	// UpstreamMessageID 是上游响应声明的 Anthropic message id（msg_...）。
+	// 仅 CLAUDE_REQUEST_ID_GROUP_IDS 名单内分组由 handler 填充，用于落库 claude_message_id。
+	UpstreamMessageID string
+	Usage             ClaudeUsage
+	Model             string
 	// UpstreamModel is the actual upstream model after mapping.
 	// Prefer empty when it is identical to Model; persistence normalizes equal values away as no-op mappings.
 	UpstreamModel string

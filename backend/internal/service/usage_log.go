@@ -192,6 +192,13 @@ type UsageLog struct {
 	// extra.upstream_request_id_header 指定的头；账户未指定头名、WS 轮次
 	// 与上游没有该头的路径为 nil。
 	UpstreamRequestID *string
+	// ClaudeRequestID 是网关为 CLAUDE_REQUEST_ID_GROUP_IDS 名单内的 Claude 分组生成、
+	// 并通过响应头 request-id 返回给下游的请求标识。只落库，不映射到任何 DTO；
+	// 未命中配置的请求为 nil。
+	ClaudeRequestID *string
+	// ClaudeMessageID 是同一请求上游返回的 message id（msg_...），规则与 ClaudeRequestID
+	// 相同：只对名单内分组落库，不映射到任何 DTO。
+	ClaudeMessageID *string
 
 	// Cache TTL Override 标记（管理员强制替换了缓存 TTL 计费）
 	CacheTTLOverridden bool

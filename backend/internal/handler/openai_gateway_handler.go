@@ -278,6 +278,9 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	if requestID, _ := parent.Value(ctxkey.RequestID).(string); strings.TrimSpace(requestID) != "" {
 		base = context.WithValue(base, ctxkey.RequestID, strings.TrimSpace(requestID))
 	}
+	if claudeRequestID := service.ClaudeRequestIDFromContext(parent); claudeRequestID != "" {
+		base = service.WithClaudeRequestID(base, claudeRequestID)
+	}
 	return base
 }
 

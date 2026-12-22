@@ -113,6 +113,11 @@ type Config struct {
 
 	ImageTaskResultTTLSeconds int `mapstructure:"image_task_result_ttl_seconds"`
 
+	// ClaudeRequestIDGroupIDs 是需要在响应头返回 request-id、并在 usage_logs.claude_request_id
+	// 落库的 Claude 分组 ID 名单。只从环境变量 CLAUDE_REQUEST_ID_GROUP_IDS（逗号分隔）读取，
+	// 为空时功能关闭。
+	ClaudeRequestIDGroupIDs []int64 `mapstructure:"-" yaml:"-"`
+
 	// Enforce only API-key spending windows in simple mode.
 	SimpleModeKeyRateLimitEnabled bool `mapstructure:"simple_mode_key_rate_limit_enabled" yaml:"simple_mode_key_rate_limit_enabled"`
 }
@@ -2008,6 +2013,11 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		cfg.Security.ForwardedClientIPHeaders = normalizeStringSlice(strings.Split(forwardedClientIPHeadersEnv, ","))
 	}
 	cfg.Server.TrustedProxiesConfigured = trustedProxiesConfigured
+	claudeRequestIDGroupIDs, err := parseClaudeRequestIDGroupIDs(os.Getenv("CLAUDE_REQUEST_ID_GROUP_IDS"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.ClaudeRequestIDGroupIDs = claudeRequestIDGroupIDs
 	// Mirror viper's own precedence: an empty environment variable is ignored by
 	// viper, so it must not pin the static default either (e.g. Compose ${VAR:-}).
 	if !viper.InConfig("gateway.request_body_memory_budget_bytes") && os.Getenv("GATEWAY_REQUEST_BODY_MEMORY_BUDGET_BYTES") == "" {

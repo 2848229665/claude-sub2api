@@ -129,7 +129,7 @@ func TestPrepareUsageLogInsert_UpstreamRequestIDArgWiring(t *testing.T) {
 	})
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
 
-	idx := len(prepared.args) - 6
+	idx := len(prepared.args) - 8
 	arg, ok := prepared.args[idx].(sql.NullString)
 	require.True(t, ok, "upstream_request_id arg should be sql.NullString, got %T", prepared.args[idx])
 	require.True(t, arg.Valid)
@@ -142,4 +142,43 @@ func TestPrepareUsageLogInsert_UpstreamRequestIDArgWiring(t *testing.T) {
 	require.False(t, nullArg.Valid, "absent upstream request id must be NULL")
 
 	require.Contains(t, usageLogSelectColumns, "upstream_request_id")
+}
+
+// TestPrepareUsageLogInsert_ClaudeTraceIDArgWiring 把 claude_request_id / claude_message_id
+// 钉在 created_at 之前；缺失时落 NULL。两列只写不读，不进入 usageLogSelectColumns。
+func TestPrepareUsageLogInsert_ClaudeTraceIDArgWiring(t *testing.T) {
+	claudeRequestID := "req_claude_123"
+	claudeMessageID := "msg_011CiGqoVrnsUZqzwdvocNPC"
+	prepared := prepareUsageLogInsert(&service.UsageLog{
+		UserID:          1,
+		APIKeyID:        2,
+		RequestID:       "client:claude-wiring",
+		Model:           "claude-sonnet-4-5",
+		ClaudeRequestID: &claudeRequestID,
+		ClaudeMessageID: &claudeMessageID,
+		CreatedAt:       time.Now().UTC(),
+	})
+	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
+
+	absent := prepareUsageLogInsert(&service.UsageLog{UserID: 1, APIKeyID: 2, RequestID: "client:claude-absent", Model: "claude-sonnet-4-5", CreatedAt: time.Now().UTC()})
+
+	for name, tc := range map[string]struct {
+		idx  int
+		want string
+	}{
+		"claude_request_id": {idx: len(prepared.args) - 3, want: claudeRequestID},
+		"claude_message_id": {idx: len(prepared.args) - 2, want: claudeMessageID},
+	} {
+		arg, ok := prepared.args[tc.idx].(sql.NullString)
+		require.True(t, ok, "%s arg should be sql.NullString, got %T", name, prepared.args[tc.idx])
+		require.True(t, arg.Valid, name)
+		require.Equal(t, tc.want, arg.String, name)
+		require.Equal(t, "text", usageLogInsertArgTypes[tc.idx], name)
+
+		nullArg, ok := absent.args[tc.idx].(sql.NullString)
+		require.True(t, ok, name)
+		require.False(t, nullArg.Valid, "absent %s must be NULL", name)
+
+		require.NotContains(t, usageLogSelectColumns, name)
+	}
 }

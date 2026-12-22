@@ -36,6 +36,10 @@ type upstreamResponseModelObserver struct {
 	firstTier         string
 	firstTierConflict bool
 	terminalTier      string
+
+	// messageID 是 Anthropic 响应声明的 message id（非流式 body 的 id，流式
+	// message_start 的 message.id）。首次声明生效。
+	messageID string
 }
 
 func (o *upstreamResponseModelObserver) Observe(model string, terminal bool) {
@@ -97,6 +101,32 @@ func (o *upstreamResponseModelObserver) ObserveAnthropic(payload []byte) {
 	}
 	tier := normalizeObservedAnthropicSpeed(firstValidTrimmedGJSONString(payload, "message.usage.speed", "usage.speed"))
 	o.ObserveServiceTier(tier, false)
+	// message id 与 model 同在 message 对象里，只在已声明 model 的 payload 上读取，
+	// 不给 delta 事件增加额外解析。
+	if o != nil && o.messageID == "" {
+		o.messageID = normalizeObservedUpstreamMessageID(firstValidTrimmedGJSONString(payload, "message.id", "id"))
+	}
+}
+
+func normalizeObservedUpstreamMessageID(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) > maxClaudeMessageIDLen {
+		id = id[:maxClaudeMessageIDLen]
+	}
+	return id
+}
+
+// MessageID 返回本次转发观测到的上游 message id，未观测到时为空串。
+func (o *upstreamResponseModelObserver) MessageID() string {
+	if o == nil {
+		return ""
+	}
+	return o.messageID
+}
+
+// ObservedUpstreamMessageID 返回当前请求最近一次转发观测到的上游 message id。
+func ObservedUpstreamMessageID(c *gin.Context) string {
+	return upstreamResponseModelObserverFromContext(c).MessageID()
 }
 
 // ObserveServiceTier records a tier declared by the upstream response. A

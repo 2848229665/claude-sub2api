@@ -122,6 +122,10 @@ type OpsInsertErrorLogInput struct {
 	// 有效(未删除)key 报错时快照的 key 脱敏前缀(前 8 位)。
 	// 落库快照而非读时 JOIN:key 之后被删(key 列被 tombstone 覆盖)仍保留当时前缀。
 	APIKeyPrefix string
+
+	// ClaudeRequestID 是 CLAUDE_REQUEST_ID_GROUP_IDS 名单内 Claude 分组通过响应头
+	// request-id 返回给下游的标识。只落库，不在任何查询/页面返回；未命中配置时为空。
+	ClaudeRequestID string
 }
 
 type OpsInsertSystemMetricsInput struct {

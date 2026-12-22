@@ -35,6 +35,10 @@ const (
 	// ClientRequestID 客户端请求的唯一标识，用于追踪请求全生命周期（用于 Ops 监控与排障）。
 	ClientRequestID Key = "ctx_client_request_id"
 
+	// ClaudeRequestID 是网关为 CLAUDE_REQUEST_ID_GROUP_IDS 名单内 Claude 分组生成的请求标识，
+	// 通过响应头 request-id 返回下游，并落库到 usage_logs.claude_request_id。
+	ClaudeRequestID Key = "ctx_claude_request_id"
+
 	// Model 请求模型标识（用于统一请求链路日志字段）。
 	Model Key = "ctx_model"
 

@@ -1,0 +1,99 @@
+name: Branch Image
+
+# 推送 claude-sub2api-* 分支时：先跑后端单元测试，通过后构建 Docker 镜像并推送到 GHCR。
+# 只用仓库自带的 GITHUB_TOKEN，不需要额外配置 secrets。
+#
+# 镜像地址：ghcr.io/<owner 小写>/<仓库名>
+#   :<分支名>          该分支最新一次构建
+#   :<分支名>-<短 sha>  对应具体提交，回滚时用这个
+on:
+  push:
+    branches:
+      - 'claude-sub2api-*'
+  workflow_dispatch:
+
+concurrency:
+  group: branch-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          check-latest: false
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - name: Verify Go version
+        run: go version | grep -q 'go1.27.5'
+      - name: Unit tests
+        working-directory: backend
+        run: make test-unit
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Resolve image name and tags
+        id: meta
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repo="${GITHUB_REPOSITORY#*/}"
+          repo="${repo,,}"
+          branch="${GITHUB_REF_NAME//\//-}"
+          short_sha="${GITHUB_SHA::7}"
+          image="ghcr.io/${owner}/${repo}"
+          version="$(cat backend/cmd/server/VERSION)-${branch}-${short_sha}"
+          {
+            echo "image=${image}"
+            echo "tags=${image}:${branch},${image}:${branch}-${short_sha}"
+            echo "version=${version}"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          # GitHub 机房在海外，用官方 Go 代理；Dockerfile 默认的 goproxy.cn 只适合国内构建。
+          build-args: |
+            GOPROXY=https://proxy.golang.org,direct
+            GOSUMDB=sum.golang.org
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ github.sha }}
+            DATE=${{ steps.meta.outputs.date }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Summary
+        run: |
+          {
+            echo "### 镜像已推送"
+            echo ""
+            echo "\`\`\`"
+            echo "${{ steps.meta.outputs.tags }}" | tr ',' '\n'
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
