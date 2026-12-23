@@ -18,18 +18,23 @@ const (
 	claudeRequestIDCandidateKey = "claude_request_id_candidate"
 	// claudeRequestIDEmittedKey 存已确认命中名单、实际返回给下游的 request-id。
 	claudeRequestIDEmittedKey = "claude_request_id_emitted"
+	// claudeRequestIDSuppressedKey 标记本次报错最终没有返回 request-id（body 里没有 request_id），
+	// 报错记录据此不再落这个 ID。
+	claudeRequestIDSuppressedKey = "claude_request_id_suppressed"
 
 	claudeRequestIDPath = "/v1/messages"
 )
 
-// ClaudeRequestIDMiddleware 让名单内 Claude 分组的 /v1/messages 响应与官方一致：
-//   - 所有响应（成功、流式、报错，包括鉴权中间件拒绝的）都带响应头 request-id；
-//   - HTTP 报错（4xx/5xx）的 JSON body 顶层已有 request_id 时（上游透传的官方报错），
-//     替换成同一个值；body 里没有 request_id 时不新增、不改动；
-//   - 成功 body 与流式中途的 event: error 不改动。
+// ClaudeRequestIDMiddleware 给名单内 Claude 分组的 /v1/messages 响应带上 request-id。
+// request-id 只表示"下游看到的就是上游的响应"：
+//   - 成功响应（含流式）带响应头 request-id，body 不改动；流式中途的 event: error 也不改动；
+//   - HTTP 报错（4xx/5xx）的 JSON body 顶层有 request_id 时（上游原样返回的报错），
+//     替换成同一个值，并带响应头；
+//   - HTTP 报错的 body 里没有 request_id 时（sub2api 本地拦截、鉴权拒绝、改写后的报错、
+//     上游的非 JSON 错误页、空 body），不带响应头，body 原样输出，报错记录也不落这个 ID。
 //
-// 必须注册在 apiKeyAuth 之前，才能覆盖鉴权阶段的拒绝响应。分组是否命中在第一次写响应时
-// 判断：此时要么已通过鉴权，要么鉴权在拒绝前已记录了识别出的 Key（Ops 回退 Key）。
+// 注册在 apiKeyAuth 之前，鉴权拒绝也会经过这里（按上面的规则不带响应头）。分组是否命中在
+// 第一次写响应时判断：此时要么已通过鉴权，要么鉴权在拒绝前已记录了识别出的 Key（Ops 回退 Key）。
 // 未配置名单、非 POST /v1/messages 时完全不介入。
 func ClaudeRequestIDMiddleware(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -158,23 +163,37 @@ func (w *claudeRequestIDWriter) Size() int {
 	return w.ResponseWriter.Size()
 }
 
-// finish 在请求处理结束时调用：没有 body 的响应也补上响应头；缓冲的报错 body
-// 写入 request_id 后输出。
+// finish 在请求处理结束时调用（响应头此时还没发出的只有报错响应）：
+//   - 缓冲的报错 body 顶层有 request_id：替换后输出，保留响应头；
+//   - 缓冲的报错 body 没有 request_id，或报错响应没有 body：去掉响应头，原样输出。
 func (w *claudeRequestIDWriter) finish() {
 	if w.finished {
 		return
 	}
 	w.finished = true
-	w.resolve()
+	if !w.resolve() {
+		return
+	}
 	if !w.buffering {
+		if !w.ResponseWriter.Written() && w.ResponseWriter.Status() >= http.StatusBadRequest {
+			w.suppress()
+		}
 		return
 	}
 	body := w.buf.Bytes()
 	if rewritten, ok := replaceClaudeRequestIDInErrorBody(body, w.id); ok {
 		body = rewritten
 		w.ResponseWriter.Header().Del("Content-Length")
+	} else {
+		w.suppress()
 	}
 	_, _ = w.ResponseWriter.Write(body)
+}
+
+// suppress 撤回还没发出的 request-id 响应头，并标记报错记录不落这个 ID。
+func (w *claudeRequestIDWriter) suppress() {
+	w.ResponseWriter.Header().Del(service.ClaudeRequestIDResponseHeader)
+	w.c.Set(claudeRequestIDSuppressedKey, true)
 }
 
 // replaceClaudeRequestIDInErrorBody 只替换报错 body 顶层已有的 request_id（例如上游原样透传的

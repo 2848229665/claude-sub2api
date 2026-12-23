@@ -69,7 +69,7 @@ func TestClaudeRequestIDMiddleware_SuccessHeaderOnlyBodyUntouched(t *testing.T) 
 	require.Equal(t, `{"id":"msg_1","type":"message"}`, rec.Body.String())
 }
 
-func TestClaudeRequestIDMiddleware_AuthRejectionGetsHeader(t *testing.T) {
+func TestClaudeRequestIDMiddleware_AuthRejectionNoHeader(t *testing.T) {
 	apiKey := claudeRequestIDTestKey(testClaudeGroupID, service.PlatformAnthropic)
 	auth := func(c *gin.Context) {
 		// 与 apiKeyAuth 一致：识别出 Key 后先记 Ops 回退 Key，再做余额检查并拒绝
@@ -82,8 +82,8 @@ func TestClaudeRequestIDMiddleware_AuthRejectionGetsHeader(t *testing.T) {
 
 	rec := doClaudeRequestIDRequest(engine, "/v1/messages")
 	require.Equal(t, http.StatusForbidden, rec.Code)
-	require.NotEmpty(t, rec.Header().Get("request-id"))
-	// body 里原本没有 request_id：不新增、不改动
+	// sub2api 自己拒绝的报错，body 里没有 request_id：不带响应头，body 不改动
+	require.Empty(t, rec.Header().Get("request-id"))
 	require.Equal(t, `{"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance"}`, rec.Body.String())
 }
 
@@ -104,18 +104,19 @@ func TestClaudeRequestIDMiddleware_UpstreamErrorRequestIDOverwritten(t *testing.
 	require.Equal(t, "bad", gjson.Get(body, "error.message").String())
 }
 
-func TestClaudeRequestIDMiddleware_ErrorBodyWithoutRequestIDUntouched(t *testing.T) {
+func TestClaudeRequestIDMiddleware_ErrorBodyWithoutRequestIDNoHeader(t *testing.T) {
 	apiKey := claudeRequestIDTestKey(testClaudeGroupID, service.PlatformAnthropic)
 	gh := &GatewayHandler{cfg: listedCfg()}
 	engine := newClaudeRequestIDTestEngine(listedCfg(), authOK(apiKey), func(c *gin.Context) {
+		// handler 已绑定 request-id（并设置了响应头），随后返回本地生成的报错
 		gh.bindClaudeRequestID(c, apiKey)
-		gh.errorResponse(c, http.StatusServiceUnavailable, "overloaded_error", "busy")
+		gh.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "claude-haiku-5-5 does not support non-default temperature")
 	})
 
 	rec := doClaudeRequestIDRequest(engine, "/v1/messages")
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	require.NotEmpty(t, rec.Header().Get("request-id"))
-	require.Equal(t, `{"error":{"message":"busy","type":"overloaded_error"},"type":"error"}`, rec.Body.String())
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Empty(t, rec.Header().Get("request-id"))
+	require.Equal(t, `{"error":{"message":"claude-haiku-5-5 does not support non-default temperature","type":"invalid_request_error"},"type":"error"}`, rec.Body.String())
 }
 
 func TestClaudeRequestIDMiddleware_StreamUntouched(t *testing.T) {
@@ -182,7 +183,7 @@ func TestClaudeRequestIDMiddleware_NonJSONAndEmptyErrorBodies(t *testing.T) {
 	})
 	rec := doClaudeRequestIDRequest(textEngine, "/v1/messages")
 	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.NotEmpty(t, rec.Header().Get("request-id"))
+	require.Empty(t, rec.Header().Get("request-id"))
 	require.Equal(t, "upstream gone", rec.Body.String())
 
 	emptyEngine := newClaudeRequestIDTestEngine(listedCfg(), authOK(apiKey), func(c *gin.Context) {
@@ -190,25 +191,63 @@ func TestClaudeRequestIDMiddleware_NonJSONAndEmptyErrorBodies(t *testing.T) {
 	})
 	rec = doClaudeRequestIDRequest(emptyEngine, "/v1/messages")
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
-	require.NotEmpty(t, rec.Header().Get("request-id"))
+	require.Empty(t, rec.Header().Get("request-id"))
 	require.Empty(t, rec.Body.String())
 }
 
-func TestClaudeRequestIDMiddleware_OpsStampFallsBackToEmittedID(t *testing.T) {
-	apiKey := claudeRequestIDTestKey(testClaudeGroupID, service.PlatformAnthropic)
-	var stamped string
-	auth := func(c *gin.Context) {
-		middleware2.SetOpsFallbackAPIKey(c, apiKey)
-		middleware2.AbortWithError(c, http.StatusForbidden, "INSUFFICIENT_BALANCE", "Insufficient account balance")
-		// 模拟 Ops 报错日志在请求结束后取值：鉴权拒绝时 ID 只在 gin 上下文里
+// newClaudeRequestIDOpsTestEngine 模拟真实路由顺序：Ops 报错日志 → request-id 中间件 → 鉴权 → handler。
+// Ops 报错日志在整个请求结束后才取 request-id。
+func newClaudeRequestIDOpsTestEngine(auth gin.HandlerFunc, h gin.HandlerFunc, stamped *string) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	ops := func(c *gin.Context) {
+		c.Next()
 		entry := &service.OpsInsertErrorLogInput{}
 		stampOpsClaudeRequestID(c, entry)
-		stamped = entry.ClaudeRequestID
+		*stamped = entry.ClaudeRequestID
 	}
-	engine := newClaudeRequestIDTestEngine(listedCfg(), auth, func(c *gin.Context) {})
-	rec := doClaudeRequestIDRequest(engine, "/v1/messages")
-	require.NotEmpty(t, stamped)
-	require.Equal(t, rec.Header().Get("request-id"), stamped)
+	engine.POST("/v1/messages", ops, ClaudeRequestIDMiddleware(listedCfg()), auth, h)
+	return engine
+}
+
+func TestClaudeRequestIDMiddleware_OpsStampFollowsReturnedHeader(t *testing.T) {
+	apiKey := claudeRequestIDTestKey(testClaudeGroupID, service.PlatformAnthropic)
+	gh := &GatewayHandler{cfg: listedCfg()}
+
+	t.Run("upstream error with request_id", func(t *testing.T) {
+		var stamped string
+		engine := newClaudeRequestIDOpsTestEngine(authOK(apiKey), func(c *gin.Context) {
+			gh.bindClaudeRequestID(c, apiKey)
+			c.Data(http.StatusBadRequest, "application/json",
+				[]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"bad"},"request_id":"req_UP"}`))
+		}, &stamped)
+		rec := doClaudeRequestIDRequest(engine, "/v1/messages")
+		require.NotEmpty(t, rec.Header().Get("request-id"))
+		require.Equal(t, rec.Header().Get("request-id"), stamped)
+	})
+
+	t.Run("local error without request_id", func(t *testing.T) {
+		var stamped string
+		engine := newClaudeRequestIDOpsTestEngine(authOK(apiKey), func(c *gin.Context) {
+			gh.bindClaudeRequestID(c, apiKey)
+			gh.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "local")
+		}, &stamped)
+		rec := doClaudeRequestIDRequest(engine, "/v1/messages")
+		require.Empty(t, rec.Header().Get("request-id"))
+		require.Empty(t, stamped)
+	})
+
+	t.Run("auth rejection", func(t *testing.T) {
+		var stamped string
+		auth := func(c *gin.Context) {
+			middleware2.SetOpsFallbackAPIKey(c, apiKey)
+			middleware2.AbortWithError(c, http.StatusForbidden, "INSUFFICIENT_BALANCE", "Insufficient account balance")
+		}
+		engine := newClaudeRequestIDOpsTestEngine(auth, func(c *gin.Context) {}, &stamped)
+		rec := doClaudeRequestIDRequest(engine, "/v1/messages")
+		require.Empty(t, rec.Header().Get("request-id"))
+		require.Empty(t, stamped)
+	})
 }
 
 func TestReplaceClaudeRequestIDInErrorBody(t *testing.T) {
@@ -239,6 +278,6 @@ func TestClaudeRequestIDMiddleware_BrokenJSONErrorBodyPassesThrough(t *testing.T
 	})
 	rec := doClaudeRequestIDRequest(engine, "/v1/messages")
 	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.NotEmpty(t, rec.Header().Get("request-id"))
+	require.Empty(t, rec.Header().Get("request-id"))
 	require.Equal(t, broken, rec.Body.String())
 }

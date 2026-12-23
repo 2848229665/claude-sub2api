@@ -40,8 +40,12 @@ func claudeRequestIDForRequest(c *gin.Context) string {
 }
 
 // stampOpsClaudeRequestID 让报错记录带上同一个 request-id，便于按下游拿到的 ID 反查报错。
+// 报错最终没有返回 request-id 时（body 里没有 request_id），不落库。
 func stampOpsClaudeRequestID(c *gin.Context, entry *service.OpsInsertErrorLogInput) {
 	if entry == nil || entry.ClaudeRequestID != "" {
+		return
+	}
+	if c != nil && c.GetBool(claudeRequestIDSuppressedKey) {
 		return
 	}
 	entry.ClaudeRequestID = claudeRequestIDForRequest(c)
